@@ -34,6 +34,9 @@ import argparse
 import getpass
 import json
 import os
+import re
+import shutil
+import subprocess
 import sys
 import time
 import urllib.error
@@ -243,6 +246,109 @@ def cmd_refresh(_):
     print(f"Refreshed; token days left: {days_left(s)}")
 
 
+CAPTION_LIMIT = 2200                     # Meta rejects longer captions (error 36004 / subcode 2207010)
+_PROTECTED = ("📜", "📷", "🎨", "#", "👇")  # credit, call-to-action and hashtag lines are never cut as prose
+_URL = re.compile(r"\s*\(https?://\S*?\)(?=;|\s*$)")  # a URL may itself contain ")"
+_SENTENCE_END = re.compile(r"(?<=[।.?!…])\s+")
+
+
+def _paragraphs(text: str) -> list[str]:
+    return text.split("\n\n")
+
+
+def _compact_credits(line: str) -> str:
+    """'📷 Photos: Title: Author, CC BY 4.0, Wikimedia Commons (url); …' → '📷 Photos (Wikimedia Commons): Author,
+    CC BY 4.0; …'. Keeps every author and licence (the CC attribution duty), drops titles and URLs, dedupes."""
+    head, _, body = line.partition(": ")
+    seen, out = set(), []
+    for entry in body.split("; "):
+        entry = _URL.sub("", entry).strip()
+        credit = entry.rpartition(": ")[2] if ": " in entry else entry
+        credit = re.sub(r",\s*Wikimedia Commons$", "", credit).strip()
+        if credit and credit not in seen:
+            seen.add(credit)
+            out.append(credit)
+    return f"{head} (Wikimedia Commons): " + "; ".join(out)
+
+
+def fit_caption(text: str, limit: int = CAPTION_LIMIT) -> str:
+    """Return the caption unchanged if it fits Instagram's limit, else shortened in this order, stopping as soon as it
+    fits: (1) drop the URLs from the 📷 photo credits, (2) compact credits to author + licence, (3) drop trailing
+    sentences from the longest prose paragraph (never the hook lines, credits, call to action or hashtags), marking
+    the cut with "…". The approved file on disk is not touched; this runs on the text sent to Instagram."""
+    text = text.strip()
+    if len(text) <= limit:
+        return text
+    paras = _paragraphs(text)
+    for step in (lambda l: _URL.sub("", l), _compact_credits):
+        paras = ["\n".join(step(l) if l.startswith("📷") else l for l in p.split("\n")) for p in paras]
+        if len("\n\n".join(paras)) <= limit:
+            return "\n\n".join(paras)
+    # (3) prose trimming. Paragraph 0 holds the title, series line and hook: never trimmed.
+    while len("\n\n".join(paras)) > limit:
+        prose = [i for i, p in enumerate(paras) if i > 0 and not p.lstrip().startswith(_PROTECTED)
+                 and len(_SENTENCE_END.split(p.rstrip("…"))) > 1]
+        if not prose:
+            break
+        i = max(prose, key=lambda k: len(paras[k]))
+        sentences = _SENTENCE_END.split(paras[i].rstrip("…").rstrip())
+        paras[i] = " ".join(sentences[:-1]).rstrip().rstrip("।.") + "…"
+    out = "\n\n".join(paras)
+    if len(out) > limit:  # nothing sensible left to trim: hard cut before the hashtags, which carry discovery
+        tags = paras[-1] if paras[-1].lstrip().startswith("#") else ""
+        room = limit - len(tags) - (3 if tags else 1)
+        out = out[: len(out) - len(tags)].rstrip()[:room].rstrip() + "…" + (f"\n\n{tags}" if tags else "")
+    return out
+
+
+NET_ERRORS = (urllib.error.URLError, TimeoutError, ConnectionError, OSError)
+RETRY_WAITS = (15, 60)                   # seconds before the 2nd and 3rd attempt
+
+
+def _with_retries(label: str, fn):
+    """Run fn(); on a network error (timeout, connection reset; not an HTTP error answer) wait and try again, up to
+    len(RETRY_WAITS) more times. Only for idempotent steps: the byte upload (offset 0 rewrites it) and status reads.
+    Never used for media_publish, where a retry after a lost reply could post twice."""
+    for wait in (*RETRY_WAITS, None):
+        try:
+            return fn()
+        except NET_ERRORS as e:
+            if isinstance(e, urllib.error.HTTPError) or wait is None:
+                raise
+            print(f"{label}: network error ({e}); retrying in {wait}s")
+            time.sleep(wait)
+
+
+IG_VIDEO_DIR = "out/instagram"           # derived upload copies; the approved out/final files are never changed
+IG_ENCODE = ["-vf", "scale=1080:1920:force_original_aspect_ratio=decrease:out_range=tv,"
+                    "pad=1080:1920:(ow-iw)/2:(oh-ih)/2,fps=30,format=yuv420p",
+             "-color_range", "tv", "-c:v", "libx264", "-profile:v", "high", "-level", "4.1", "-preset", "medium",
+             "-crf", "21", "-maxrate", "8M", "-bufsize", "16M", "-g", "60",
+             "-c:a", "aac", "-b:a", "128k", "-ar", "44100", "-ac", "2", "-movflags", "+faststart"]
+
+
+def instagram_video(src: Path) -> Path:
+    """An upload copy of src in Instagram's Reels spec: H.264 High 4.1, limited-range yuv420p (the finals are
+    full-range yuvj420p, which Instagram's processing rejects), 30 fps, ≤8 Mbps, AAC 44.1 kHz stereo, moov first.
+    Cached next to the episode; rebuilt when the source is newer. Falls back to src if ffmpeg is missing."""
+    src = Path(src)
+    if not shutil.which("ffmpeg"):
+        print("ffmpeg not found; uploading the original file")
+        return src
+    out = src.parents[1] / "instagram" / f"{src.stem}_ig.mp4"
+    if out.exists() and out.stat().st_mtime >= src.stat().st_mtime:
+        return out
+    out.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out.with_suffix(".tmp.mp4")
+    r = subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", str(src), *IG_ENCODE, str(tmp)],
+                       capture_output=True, text=True)
+    if r.returncode != 0:
+        tmp.unlink(missing_ok=True)
+        raise SystemExit(f"re-encoding {src.name} for Instagram failed: {r.stderr.strip()[-400:]}")
+    tmp.replace(out)
+    return out
+
+
 def _prepare(ep: Path, video_name: str):
     """Checks shared by the CLI and publish_reel; exits (SystemExit) with a message on any problem."""
     meta_path = ep / "episode.json"
@@ -270,6 +376,9 @@ def publish_reel(ep: Path, video: str, on_container=None) -> dict:
     lookup afterwards does not raise (permalink is then None)."""
     ep = Path(ep)
     meta_path, meta, video_path, caption, size = _prepare(ep, video)
+    caption = fit_caption(caption)
+    upload = instagram_video(video_path)
+    size = upload.stat().st_size
     s = load()
     tok, uid, g = s["access_token"], s["ig_user_id"], base(s)
     c = call("POST", f"{g}/{VERSION}/{uid}/media", {"media_type": "REELS", "upload_type": "resumable", "caption": caption,
@@ -279,10 +388,13 @@ def publish_reel(ep: Path, video: str, on_container=None) -> dict:
         on_container(cid)
     print(f"container {cid}; uploading…")
     # Upload to the `uri` Meta returns: its API version can differ from ours (v27.0 vs v26.0 → FILE_NOT_FOUND).
-    call("POST", c.get("uri") or f"{RUPLOAD}/{VERSION}/{cid}", headers={"Authorization": f"OAuth {tok}", "offset": "0", "file_size": str(size)},
-         body=video_path.read_bytes())
+    data = upload.read_bytes()
+    _with_retries("upload", lambda: call(
+        "POST", c.get("uri") or f"{RUPLOAD}/{VERSION}/{cid}",
+        headers={"Authorization": f"OAuth {tok}", "offset": "0", "file_size": str(size)}, body=data))
     for _ in range(90):                       # up to ~15 min of processing
-        st = call("GET", f"{g}/{VERSION}/{cid}", {"fields": "status_code,status", "access_token": tok})
+        st = _with_retries("status", lambda: call("GET", f"{g}/{VERSION}/{cid}",
+                                                   {"fields": "status_code,status", "access_token": tok}))
         code = st.get("status_code")
         if code == "FINISHED":
             break
@@ -318,7 +430,7 @@ def cmd_publish(a):
     ep = Path(a.episode)
     ep = ep if ep.is_dir() else LAB / "episodes" / a.episode
     _, meta, video, caption, size = _prepare(ep, a.video)
-    print(f"Episode {meta['id']} · {video.name} · {size / 2**20:.0f} MB · caption {len(caption)} chars")
+    print(f"Episode {meta['id']} · {video.name} · {size / 2**20:.0f} MB · caption {len(caption)} chars, {len(fit_caption(caption))} sent")
     if a.dry_run:
         print("dry run: nothing uploaded")
         return

@@ -324,11 +324,72 @@ class PublishReelTest(unittest.TestCase):
                 return {"status_code": "FINISHED"}
             seen = []
             with mock.patch.object(ip, "call", side_effect=fake), \
+                 mock.patch.object(ip, "instagram_video", side_effect=lambda v: v), \
                  mock.patch.object(ip, "load", return_value={"access_token": "t", "ig_user_id": "U"}):
                 res = ip.publish_reel(d, "v.mp4", on_container=seen.append)
             self.assertEqual(res, {"media_id": "M", "permalink": None})
             self.assertEqual(seen, ["C"])
             self.assertEqual(json.loads((d / "episode.json").read_text())["published"]["instagram"]["media_id"], "M")
+
+
+class FitCaptionTest(unittest.TestCase):
+    import instagram_publish as ip
+    CREDITS = "; ".join(f"Photo {i} (x): Author{i}, CC BY-SA 4.0, Wikimedia Commons "
+                        f"(https://commons.wikimedia.org/wiki/File:Photo_{i}_(x).jpg)" for i in range(12))
+    TEXT = ("Title 🐒\nSeries · part 8/17\n\n" + "एक वाक्य है। " * 40 + "\n\n👇 Comment below.\n\n"
+            + "One sentence here. " * 30 + "\n\n📜 Sources: x\n📷 Photos: " + CREDITS
+            + "\n🎨 Paintings: Kathakaar\n\n#Ramayana #Kathakaar")
+
+    def test_short_caption_unchanged(self):
+        self.assertEqual(self.ip.fit_caption("  hello #tag \n"), "hello #tag")
+
+    def test_urls_dropped_first_including_urls_with_parentheses(self):
+        out = self.ip.fit_caption(self.TEXT, len(self.TEXT) - 100)
+        self.assertNotIn("http", out)
+        self.assertNotIn(".jpg)", out)
+        self.assertIn("Photo 11 (x): Author11, CC BY-SA 4.0, Wikimedia Commons", out)
+        self.assertIn("एक वाक्य है। " * 40, out)            # prose untouched
+
+    def test_every_author_and_licence_survive_and_hashtags_last(self):
+        for limit in (1500, 1000, 600):
+            out = self.ip.fit_caption(self.TEXT, limit)
+            self.assertLessEqual(len(out), limit)
+            self.assertTrue(out.startswith("Title 🐒\nSeries · part 8/17"))
+            self.assertTrue(out.endswith("#Ramayana #Kathakaar"))
+            self.assertIn("👇 Comment below.", out)
+            if limit >= 1000:
+                for i in range(12):
+                    self.assertIn(f"Author{i}, CC BY-SA 4.0", out)
+
+    def test_prose_cut_at_sentence_with_ellipsis(self):
+        out = self.ip.fit_caption(self.TEXT, 1000)
+        self.assertIn("है…", out)
+        self.assertNotIn("।…", out)
+
+
+class RetryTest(unittest.TestCase):
+    import instagram_publish as ip
+
+    def test_network_error_retried_then_succeeds(self):
+        n = []
+        def flaky():
+            n.append(1)
+            if len(n) < 3:
+                raise ConnectionResetError("reset")
+            return "ok"
+        with mock.patch.object(self.ip.time, "sleep") as sl:
+            self.assertEqual(self.ip._with_retries("t", flaky), "ok")
+        self.assertEqual(len(n), 3)
+        self.assertEqual([c.args[0] for c in sl.call_args_list], [15, 60])
+
+    def test_gives_up_after_three_tries_and_http_errors_not_retried(self):
+        with mock.patch.object(self.ip.time, "sleep"):
+            with self.assertRaises(TimeoutError):
+                self.ip._with_retries("t", mock.Mock(side_effect=TimeoutError("slow")))
+            m = mock.Mock(side_effect=SystemExit("Instagram API error 400"))
+            with self.assertRaises(SystemExit):
+                self.ip._with_retries("t", m)
+            self.assertEqual(m.call_count, 1)
 
 
 if __name__ == "__main__":
