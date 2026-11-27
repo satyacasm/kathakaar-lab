@@ -261,6 +261,7 @@ def start(now=None, plan_path=None, slug_hint=None, max_videos=None, run_start=N
         raise ProduceError(f"{', '.join(open_)} is still producing: run `produce.py finish` or `produce.py fail` first")
     # series records (finished videos queued by series.py) have their own slot and never hold the producer back
     if sum(r["status"] in BUFFER_STATUSES and (r.get("cell") or {}).get("format") != "series"
+           and not r.get("yt_public")   # requeued Instagram-only posts are not new stock
            for r in records) >= BUFFER_TARGET:
         return "STOP buffer"
     max_videos = DEFAULT_MAX if max_videos is None else max_videos

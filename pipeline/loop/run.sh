@@ -215,8 +215,8 @@ job_ask() {
   python3 pipeline/loop/ask.py
 }
 
-job_publish() {
-  python3 pipeline/loop/publish.py slot
+job_publish() {  # 2 h cap: a stalled Instagram upload once held the lock 7 h and made the next slot (018) miss
+  perl -e "$DEADLINE_PL" 7200 python3 pipeline/loop/publish.py slot
 }
 
 job_status() {
