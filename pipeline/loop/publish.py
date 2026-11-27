@@ -152,10 +152,11 @@ def _process(rec, now: datetime, dry_run: bool, say) -> str:
     return "posted"
 
 
-def _pending_ig():
-    """Approved records already public on YouTube that still owe Instagram (never touch YouTube again)."""
-    return sorted((r for r in vqueue.load() if r["status"] == "approved" and r.get("yt_public") and r.get("slot")),
-                  key=lambda r: r["slot"])
+def _pending_ig(now: datetime):
+    """Approved records already public on YouTube that still owe Instagram (never touch YouTube again) and whose
+    slot has come; a record requeued for Instagram onto a future slot waits for it."""
+    return sorted((r for r in vqueue.load() if r["status"] == "approved" and r.get("yt_public") and r.get("slot")
+                   and datetime.fromisoformat(r["slot"]) <= now), key=lambda r: r["slot"])
 
 
 def _run(now: datetime, dry_run: bool, say) -> str:
@@ -173,7 +174,7 @@ def _run(now: datetime, dry_run: bool, say) -> str:
             inbox.add(f"{rid} missed its slot by more than 2 h; moved to "
                       f"{datetime.fromisoformat(new).strftime('%a %d %b %H:%M IST')}", "info")
     results, handled = [], set()
-    for rec in _pending_ig():
+    for rec in _pending_ig(now):
         handled.add(rec["id"])
         results.append(_process(rec, now, dry_run, say))
     due = vqueue.due(now)

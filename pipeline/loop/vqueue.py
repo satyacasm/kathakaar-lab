@@ -247,6 +247,22 @@ def requeue(record_id: str) -> dict:
         return r
 
 
+def requeue_instagram(record_id: str, now: datetime, only: str | None = "12:30") -> dict:
+    """failed -> approved for a record already public on YouTube whose Instagram post failed: clears the retry and
+    container state and gives it the next free slot (12:30 by default, so the evening series keeps its 19:30 slots).
+    publish.py then posts only the Instagram half when that slot comes. The approval digests are kept unchanged."""
+    with _edit() as records:
+        r = _find(records, record_id)
+        if r["status"] != "failed" or not r.get("yt_public") or r.get("ig_mode") != "api":
+            raise QueueError(f"{record_id}: only failed, YouTube-public, api-mode records can be requeued for Instagram")
+        slot = next_free_slot(records, now, only).isoformat()
+        for k in ("ig_retry", "ig_container", "reason"):
+            r.pop(k, None)
+        _set_status(r, "preview_ready", _now())
+        _set_status(r, "approved", _now(), slot=slot)
+        return r
+
+
 def reseal(record_id: str, exists: Callable[[str], bool], digests: Callable[[str], dict],
            yt_change: Callable[[dict, dict], str | None]) -> dict:
     """failed -> preview_ready for a record whose private preview still exists and is still what would go public:

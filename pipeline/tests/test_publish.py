@@ -69,6 +69,35 @@ class PublishTest(unittest.TestCase):
         self.assertEqual(yt["youtube"]["privacy"], "public")
         self.assertIn("youtube_preview", yt)
 
+    def _fail_on_instagram(self, rid="ep1"):
+        self.make(rid)
+        self.ig.side_effect = SystemExit("Instagram API error 400")
+        publish.run_slot(at(12, 31)); publish.run_slot(at(19, 31))
+        self.assertEqual(self.rec(rid)["status"], "failed")
+        self.ig.side_effect = None
+        self.ig.reset_mock(); self.yt.reset_mock()
+
+    def test_requeue_instagram_waits_for_its_slot_then_posts_only_instagram(self):
+        self._fail_on_instagram()
+        r = vqueue.requeue_instagram("ep1", at(13, 0))
+        self.assertEqual((r["status"], r["slot"]), ("approved", "2026-11-19T12:30:00+05:30"))
+        self.assertNotIn("ig_retry", r)
+        self.assertEqual(publish.run_slot(at(19, 31)), "nothing_due")   # not before its slot
+        self.ig.assert_not_called()
+        self.assertEqual(publish.run_slot(at(12, 31, day=19)), "posted")
+        self.ig.assert_called_once()
+        self.yt.assert_not_called()
+
+    def test_requeue_instagram_takes_successive_free_1230_slots(self):
+        self._fail_on_instagram("a"); self._fail_on_instagram("b")
+        slots = [vqueue.requeue_instagram(i, at(13, 0))["slot"] for i in ("a", "b")]
+        self.assertEqual(slots, ["2026-11-19T12:30:00+05:30", "2026-11-20T12:30:00+05:30"])
+
+    def test_requeue_instagram_refuses_records_not_public_on_youtube(self):
+        self.make()
+        with self.assertRaises(vqueue.QueueError):
+            vqueue.requeue_instagram("ep1", at(13, 0))
+
     def test_ig_failure_then_retry_without_youtube_again(self):
         self.make()
         self.ig.side_effect = SystemExit("Instagram API error 500")
