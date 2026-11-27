@@ -135,9 +135,11 @@ def _process(rec, now: datetime, dry_run: bool, say) -> str:
     try:
         if already:
             res = {"media_id": already["media_id"]}
-        elif rec.get("ig_container") and instagram_publish.container_published(rec["ig_container"]):
+        elif rec.get("ig_container") and (cst := instagram_publish.container_status(rec["ig_container"])) == "PUBLISHED":
             inbox.add(f"{rec['id']}: Instagram reports the earlier upload as published; check the post and its link", "info")
             res = {"media_id": None}
+        elif rec.get("ig_container") and cst == "FINISHED":   # finished after the last run stopped waiting
+            res = instagram_publish.publish_finished_container(ep, API_VIDEO, rec["ig_container"])
         else:
             res = instagram_publish.publish_reel(
                 ep, API_VIDEO, on_container=lambda cid: vqueue.update(rec["id"], ig_container=cid))

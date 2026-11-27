@@ -389,9 +389,16 @@ def publish_reel(ep: Path, video: str, on_container=None) -> dict:
     print(f"container {cid}; uploading…")
     # Upload to the `uri` Meta returns: its API version can differ from ours (v27.0 vs v26.0 → FILE_NOT_FOUND).
     data = upload.read_bytes()
-    _with_retries("upload", lambda: call(
-        "POST", c.get("uri") or f"{RUPLOAD}/{VERSION}/{cid}",
-        headers={"Authorization": f"OAuth {tok}", "offset": "0", "file_size": str(size)}, body=data))
+    try:
+        _with_retries("upload", lambda: call(
+            "POST", c.get("uri") or f"{RUPLOAD}/{VERSION}/{cid}",
+            headers={"Authorization": f"OAuth {tok}", "offset": "0", "file_size": str(size)}, body=data))
+    except SystemExit as e:
+        # rupload can answer 400 ProcessingFailedError although it stored the bytes and the container then reaches
+        # FINISHED (seen 2026-11-27 on 013). The container status below is the real verdict, so carry on to it.
+        if "ProcessingFailedError" not in str(e.code):
+            raise
+        print("upload answered ProcessingFailedError; checking the container status instead")
     for _ in range(90):                       # up to ~15 min of processing
         st = _with_retries("status", lambda: call("GET", f"{g}/{VERSION}/{cid}",
                                                    {"fields": "status_code,status", "access_token": tok}))
@@ -403,8 +410,14 @@ def publish_reel(ep: Path, video: str, on_container=None) -> dict:
         time.sleep(10)
     else:
         raise SystemExit("still processing after 15 min; container id saved below, publish later")
+    return _publish_container(s, cid, meta_path, meta, video_path.name)
+
+
+def _publish_container(s: dict, cid: str, meta_path: Path, meta: dict, video_name: str) -> dict:
+    """media_publish a FINISHED container and log published.instagram in episode.json at once."""
+    tok, uid, g = s["access_token"], s["ig_user_id"], base(s)
     pub = call("POST", f"{g}/{VERSION}/{uid}/media_publish", {"creation_id": cid, "access_token": tok})
-    ig = {"media_id": pub["id"], "video": video_path.name}
+    ig = {"media_id": pub["id"], "video": video_name}
     meta.setdefault("published", {})["instagram"] = ig            # saved at once: the post is already public
     meta_path.write_text(json.dumps(meta, ensure_ascii=False, indent=1) + "\n")
     permalink = None
@@ -419,11 +432,24 @@ def publish_reel(ep: Path, video: str, on_container=None) -> dict:
     return {"media_id": pub["id"], "permalink": permalink}
 
 
-def container_published(container_id: str) -> bool:
-    """True iff Instagram says this container was already published (used before any retry)."""
+def container_status(container_id: str) -> str | None:
+    """Instagram's status_code for a container: IN_PROGRESS, FINISHED, PUBLISHED, ERROR or EXPIRED."""
     s = load()
     st = call("GET", f"{base(s)}/{VERSION}/{container_id}", {"fields": "status_code", "access_token": s["access_token"]})
-    return st.get("status_code") == "PUBLISHED"
+    return st.get("status_code")
+
+
+def container_published(container_id: str) -> bool:
+    """True iff Instagram says this container was already published (used before any retry)."""
+    return container_status(container_id) == "PUBLISHED"
+
+
+def publish_finished_container(ep: Path, video: str, container_id: str) -> dict:
+    """Publish an earlier upload that finished processing after publish_reel stopped waiting (Instagram sometimes
+    takes longer than 15 min), instead of uploading again. Same checks and episode.json logging as publish_reel."""
+    ep = Path(ep)
+    meta_path, meta, video_path, _caption, _size = _prepare(ep, video)
+    return _publish_container(load(), container_id, meta_path, meta, f"{video_path.stem}_ig.mp4")
 
 
 def cmd_publish(a):

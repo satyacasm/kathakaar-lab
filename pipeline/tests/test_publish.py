@@ -269,7 +269,7 @@ class PublishTest(unittest.TestCase):
         self.ig.side_effect = fail_after_container
         self.assertEqual(publish.run_slot(at(12, 31)), "ig_retry_pending")
         self.assertEqual(self.rec()["ig_container"], "C1")
-        with mock.patch.object(publish.instagram_publish, "container_published", return_value=True):
+        with mock.patch.object(publish.instagram_publish, "container_status", return_value="PUBLISHED"):
             self.assertEqual(publish.run_slot(at(19, 31)), "posted")
         self.assertEqual(self.ig.call_count, 1)
         self.assertEqual(self.rec()["status"], "posted")
@@ -282,9 +282,24 @@ class PublishTest(unittest.TestCase):
         self.ig.side_effect = fail_after_container
         publish.run_slot(at(12, 31))
         self.ig.side_effect = None
-        with mock.patch.object(publish.instagram_publish, "container_published", return_value=False):
+        with mock.patch.object(publish.instagram_publish, "container_status", return_value="IN_PROGRESS"):
             self.assertEqual(publish.run_slot(at(19, 31)), "posted")
         self.assertEqual(self.ig.call_count, 2)
+
+    def test_retry_publishes_finished_container_without_uploading_again(self):
+        d = self.make()
+        def slow(ep, video, on_container=None):
+            on_container("C1")
+            raise SystemExit("still processing after 15 min")
+        self.ig.side_effect = slow
+        publish.run_slot(at(12, 31))
+        with mock.patch.object(publish.instagram_publish, "container_status", return_value="FINISHED"), \
+             mock.patch.object(publish.instagram_publish, "publish_finished_container",
+                               return_value={"media_id": "M9", "permalink": None}) as pf:
+            self.assertEqual(publish.run_slot(at(19, 31)), "posted")
+        pf.assert_called_once_with(d, "reel_with_song.mp4", "C1")
+        self.assertEqual(self.ig.call_count, 1)
+        self.assertEqual((self.rec()["status"], self.rec()["ig_media_id"]), ("posted", "M9"))
 
     def test_retry_and_due_record_handled_in_one_run(self):
         self.make("a")
@@ -359,6 +374,46 @@ class PublishReelTest(unittest.TestCase):
             self.assertEqual(res, {"media_id": "M", "permalink": None})
             self.assertEqual(seen, ["C"])
             self.assertEqual(json.loads((d / "episode.json").read_text())["published"]["instagram"]["media_id"], "M")
+
+
+class UploadVerdictTest(unittest.TestCase):
+    import instagram_publish as ip
+
+    def run_with(self, upload_error, status):
+        with tempfile.TemporaryDirectory() as t:
+            d = Path(t)
+            (d / "out/final").mkdir(parents=True); (d / "out/package").mkdir(parents=True)
+            (d / "out/final/v.mp4").write_bytes(b"x")
+            (d / "out/package/caption_instagram.txt").write_text("c")
+            (d / "episode.json").write_text(json.dumps({"id": "e"}))
+            def fake(method, url, params=None, headers=None, body=None):
+                if url == "https://up":
+                    raise SystemExit(upload_error)
+                if url.endswith("/media_publish"):
+                    return {"id": "M"}
+                if method == "POST" and url.endswith("/media"):
+                    return {"id": "C", "uri": "https://up"}
+                if url.endswith("/M"):
+                    return {"permalink": "https://ig/p"}
+                return {"status_code": status}
+            with mock.patch.object(self.ip, "call", side_effect=fake), \
+                 mock.patch.object(self.ip, "instagram_video", side_effect=lambda v: v), \
+                 mock.patch.object(self.ip.time, "sleep"), \
+                 mock.patch.object(self.ip, "load", return_value={"access_token": "t", "ig_user_id": "U"}):
+                return self.ip.publish_reel(d, "v.mp4")
+
+    PFE = 'Instagram API error 400 on POST https://up: {"debug_info":{"type":"ProcessingFailedError"}}'
+
+    def test_processing_failed_upload_but_finished_container_is_published(self):
+        self.assertEqual(self.run_with(self.PFE, "FINISHED")["media_id"], "M")
+
+    def test_processing_failed_upload_and_error_container_fails(self):
+        with self.assertRaises(SystemExit):
+            self.run_with(self.PFE, "ERROR")
+
+    def test_other_upload_errors_still_fail(self):
+        with self.assertRaises(SystemExit):
+            self.run_with("Instagram API error 400 on POST https://up: FILE_NOT_FOUND", "FINISHED")
 
 
 class FitCaptionTest(unittest.TestCase):
