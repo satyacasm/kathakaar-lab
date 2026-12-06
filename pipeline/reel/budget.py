@@ -4,6 +4,9 @@ The ledger lives next to the episode folders: <ep_dir>/../credits.json. Higgsfie
 this only records and checks numbers.
 
 Loop caps: the content loop has its own monthly cap (config.json "loop_credits") on top of credits_per_month.
+Hero reel: one loop video a month (cell format "hero") has its own cap (config.json "hero_monthly.credits"); it is
+exempt from credits_per_reel and the loop cap, and still answers to credits_per_month. Credits reset monthly, so this
+spends what would otherwise go unused on the one format that has driven reach (a Jatayu-style song reel).
 CLI (run from the repo root):  pipeline/.venv/bin/python pipeline/reel/budget.py loop-status
 """
 from __future__ import annotations
@@ -90,20 +93,46 @@ def can_spend(amount: float, month: str, loop_ids, ledger=None) -> tuple[bool, s
     return True, "ok"
 
 
-def queue_ids() -> set:
-    """Ids of videos in the approval queue; empty if the queue file does not exist."""
+def _queue() -> list:
     loop_dir = str(Path(__file__).resolve().parents[1] / "loop")
     if loop_dir not in sys.path:
         sys.path.insert(0, loop_dir)
     import vqueue                               # a broken vqueue must fail loudly, not disable the cap
     if not vqueue.QUEUE.exists():
-        return set()
-    return {r["id"] for r in vqueue.load()}
+        return []
+    return vqueue.load()
+
+
+def queue_ids() -> set:
+    """Ids of loop videos that answer to the loop cap (every queued video except the monthly hero reel)."""
+    return {r["id"] for r in _queue() if (r.get("cell") or {}).get("format") != "hero"}
+
+
+def hero_ids() -> set:
+    """Ids of monthly hero reels in the queue."""
+    return {r["id"] for r in _queue() if (r.get("cell") or {}).get("format") == "hero"}
+
+
+def hero_cap(month: str) -> float:
+    return float(S.load_config().get("hero_monthly", {}).get("credits", 0))
+
+
+def hero_cap_problem(amount: float, month: str, ids, ledger=None) -> str | None:
+    """Reason string if spending `amount` on hero reels would exceed the monthly hero cap or the global cap."""
+    ledger = ledger if ledger is not None else _default_ledger()
+    cap, spent = hero_cap(month), loop_spent(month, ids, ledger)
+    if spent + amount > cap + 1e-9:
+        return f"hero cap: {spent:g} spent + {amount:g} > {cap:g} for {month}"
+    gcap, gspent = S.load_config()["credits_per_month"], month_spent(ledger, month)
+    if gspent + amount > gcap + 1e-9:
+        return f"monthly cap: {gspent:g} spent + {amount:g} > {gcap} for {month}"
+    return None
 
 
 def loop_status(today=None) -> int:
     month = (today or dt.date.today()).strftime("%Y-%m")
     ids = queue_ids()
+    print(f"hero reel {month}: {loop_spent(month, hero_ids()):g} / {hero_cap(month):g}")
     print(f"loop credits {month}: {loop_spent(month, ids):g} / {loop_cap(month):g} "
           f"(global {month_spent(_default_ledger(), month):g} / {S.load_config()['credits_per_month']}, "
           f"{len(ids)} queued videos)")
@@ -134,6 +163,7 @@ def summary(ep_dir, today=None) -> dict:
     shots = S.load_shots(ep)
     ledger = load_ledger(ep)
     month = (today or dt.date.today()).strftime("%Y-%m")
+    reel_cap = hero_cap(month) if ep.name in hero_ids() else cfg["credits_per_reel"]   # the monthly hero reel
     pend = pending_hero(ep, shots, ledger)           # still to make: no raw file, no ledger entry
     done = logged(ledger, ep.name)
     unlogged = [s for s in shots["shots"] if s.get("source") == "hero" and s["n"] not in done]
@@ -149,7 +179,8 @@ def summary(ep_dir, today=None) -> dict:
                 hero_seconds=sum(s["hero"]["duration"] for s in all_hero if isinstance(s.get("hero"), dict)
                                  and isinstance(s["hero"].get("duration"), (int, float))),
                 hero_count=len(all_hero),
-                over_reel=ep_spent + pend_total > cfg["credits_per_reel"] + 1e-9,
+                reel_cap=reel_cap,
+                over_reel=ep_spent + pend_total > reel_cap + 1e-9,
                 over_month=m_spent + pend_total > cfg["credits_per_month"] + 1e-9)
 
 
@@ -158,7 +189,7 @@ def cap_problems(sm) -> list[str]:
     out = []
     if sm["over_reel"]:
         out.append(f"hero plan is over the per-reel cap: {sm['reel_total']:g} credits "
-                   f"({sm['episode_spent']:g} already spent + {sm['pending_total']:g} planned) > {c['credits_per_reel']}")
+                   f"({sm['episode_spent']:g} already spent + {sm['pending_total']:g} planned) > {sm['reel_cap']:g}")
     if sm["over_month"]:
         out.append(f"hero plan is over the monthly cap: {sm['month_total']:g} credits "
                    f"({sm['month_spent']:g} spent in {sm['month']} + {sm['pending_total']:g} planned) > "
@@ -196,6 +227,14 @@ def hero_plan(ep_dir) -> int:
     print(f"\n  planned (all hero shots not yet in the ledger): {sm['pending_total']:g} credits")
     print(f"  this reel          : {sm['reel_total']:g} / {c['credits_per_reel']}")
     print(f"  month {sm['month']}    : {sm['month_total']:g} / {c['credits_per_month']}")
+    heroes = hero_ids()
+    if ep.name in heroes:                       # the monthly hero reel: its own cap replaces per-reel and loop caps
+        why = hero_cap_problem(sm["pending_total"], sm["month"], heroes, load_ledger(ep))
+        for m in ([why] if why else []):
+            print("REFUSED:", m)
+        print(f"  hero cap {sm['month']}: {loop_spent(sm['month'], heroes, load_ledger(ep)) + sm['pending_total']:g} / "
+              f"{hero_cap(sm['month']):g}")
+        return 1 if why else 0
     probs = cap_problems(sm)
     ids = queue_ids()
     if ep.name in ids:                          # loop videos also answer to the loop cap

@@ -38,6 +38,9 @@ FORMATS = ("music", "narrated", "claim", "shloka", "dialogue")
 AUDIO = {"music": ("popular", "library", "original"), "shloka": ("library", "original"),
          "dialogue": ("popular",), "narrated": ("bed",), "claim": ("bed",)}
 CREDIT_EST = {"music": 10, "shloka": 4, "dialogue": 6, "narrated": 0, "claim": 0}
+# The monthly hero reel (Jatayu recipe: one famous hero, action, a trending song, premium video model). Not an
+# experiment cell: it is placed once a month by place_hero, on its own credit cap (reel/config.json hero_monthly).
+HERO = ("hero", "popular")
 ORIGINAL_EXTRA = 3
 SLOTS = ("12:30", "19:30")
 FREE = ("narrated", "claim")
@@ -53,8 +56,15 @@ TOPICS = BASE_TOPICS + tuple(EXTRA_TOPIC.values())
 HEADER = ("day", "slot", "format", "audio", "topic_source", "locked", "id")
 
 
+def _hero_cfg() -> dict:
+    from reel import shots
+    return shots.load_config().get("hero_monthly") or {}
+
+
 def cell_cost(cell) -> float:
     f, a = cell
+    if f == HERO[0]:
+        return float(_hero_cfg().get("credits", 0))
     return CREDIT_EST[f] + (ORIGINAL_EXTRA if a == "original" and CREDIT_EST[f] else 0)
 
 
@@ -320,8 +330,42 @@ def write(rows: list, path) -> None:
     os.replace(tmp, p)
 
 
-def next_row(rows: list, queue_records: list):
-    """Earliest row without an id (queue_records is accepted for the caller's convenience; the id is the marker)."""
+def place_hero(rows: list, queue_records: list, existing: list = (), cfg: dict = None) -> list:
+    """Turn one row per calendar month into the hero reel: the first row on or after hero_monthly.day, preferring
+    hero_monthly.slot. Skipped for a month that already has a hero row (in `existing` plan rows or among `rows`)
+    or a hero record in the queue. The row is locked so a regeneration keeps it."""
+    cfg = cfg if cfg is not None else _hero_cfg()
+    if not cfg.get("credits"):
+        return rows
+    day, slot = int(cfg.get("day", 20)), cfg.get("slot", "19:30")
+    done = {r["day"][:7] for r in list(existing) + rows if r.get("format") == HERO[0]}
+    for rec in queue_records or []:
+        c = rec.get("cell") or {}
+        if c.get("format") == HERO[0] and c.get("day"):
+            done.add(c["day"][:7])
+    for month in sorted({r["day"][:7] for r in rows}):
+        if month in done:
+            continue
+        cands = [r for r in rows if r["day"][:7] == month and int(r["day"][8:10]) >= day and not r.get("id")
+                 and not r.get("locked")]
+        if not cands:
+            continue
+        first = min(r["day"] for r in cands)
+        pick = next((r for r in cands if r["day"] == first and r["slot"] == slot), None) \
+            or min(cands, key=lambda r: (r["day"], r["slot"] != slot))
+        pick.update(format=HERO[0], audio=HERO[1], topic_source="song_story", locked=True)
+        done.add(month)
+    return rows
+
+
+def next_row(rows: list, queue_records: list, today: date = None):
+    """Earliest row without an id (queue_records is accepted for the caller's convenience; the id is the marker).
+    A hero row whose day has come goes first, so a backlog of older rows cannot push it into the next month."""
+    open_rows = sorted((r for r in rows if not r.get("id")), key=lambda r: (r["day"], r["slot"]))
+    if today is not None:
+        for r in open_rows:
+            if r.get("format") == HERO[0] and r["day"] <= today.isoformat():
+                return r
     for r in sorted(rows, key=lambda r: (r["day"], r["slot"])):
         if not r.get("id"):
             return r
@@ -363,6 +407,18 @@ def _load_scores(records):
     except Exception as e:                              # no data / review cannot load
         print(f"scores unavailable ({type(e).__name__}: {e}); using exploration rows", file=sys.stderr)
         return {}
+
+
+def _hero_reminder(row) -> None:
+    """Ask Satyam for the song: the producer cannot download popular songs, and without one the row falls back."""
+    try:
+        import audio_pool, inbox
+        if audio_pool.list_tracks("popular"):
+            return
+        inbox.add(f"Monthly hero reel planned for {row['day']} {row['slot']}: put one trending song (mp3) in "
+                  "music-lab/pool/popular/ before then, or it will be made as a narrated Short", "decision")
+    except Exception as e:                      # a reminder must never break planning
+        print(f"warning: hero reminder not posted ({e})", file=sys.stderr)
 
 
 def _keep_before(path, start: date) -> list:
@@ -420,7 +476,12 @@ def main(argv=None):
         new = exploit_week(start, cs, left, existing_counts(records)) if cs else fortnight(start, records, left)[:WEEK_ROWS]
         if not cs:
             print("no scored cells: wrote exploration rows (fortnight order, first 14)")
-    write(_keep_before(path, start) + new, path)
+    kept = _keep_before(path, start)
+    new = place_hero(new, records, existing=kept + read(path))
+    hero = [r for r in new if r["format"] == HERO[0]]
+    write(kept + new, path)
+    for r in hero:
+        _hero_reminder(r)
     print(f"wrote {len(new)} rows from {start} ({left:g} credits left) to {path}")
     return 0
 

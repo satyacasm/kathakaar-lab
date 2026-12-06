@@ -90,7 +90,7 @@ def cmd_check(ep: Path, strict=False) -> int:
         c = sm["cfg"]
         print(f"\nhero shots: {sm['hero_count']} ({sm['hero_seconds']:g} s of hero video)")
         print(f"credit estimate: {sm['pending_total']:g} for {sm['unlogged']} hero shot(s) not yet in the ledger; this reel {sm['reel_total']:g} / "
-              f"{c['credits_per_reel']}; month {sm['month']} {sm['month_total']:g} / {c['credits_per_month']}")
+              f"{sm['reel_cap']:g}; month {sm['month']} {sm['month_total']:g} / {c['credits_per_month']}")
         for m in budget.cap_problems(sm):
             rep.err(m)
     except (S.ReelError, KeyError, TypeError) as e:

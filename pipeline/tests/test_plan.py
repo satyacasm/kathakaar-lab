@@ -205,3 +205,53 @@ class TestExploit(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestHero(unittest.TestCase):
+    CFG = {"credits": 200, "day": 20, "slot": "19:30"}
+
+    def rows(self, start=date(2026, 12, 14), n=28):
+        return plan.fortnight(start, [], 300)[:n]
+
+    def test_one_hero_on_or_after_day_20_evening(self):
+        rows = plan.place_hero(self.rows(), [], cfg=self.CFG)
+        hero = [r for r in rows if r["format"] == "hero"]
+        self.assertEqual(len(hero), 1)
+        self.assertEqual((hero[0]["day"], hero[0]["slot"], hero[0]["audio"]), ("2026-12-20", "19:30", "popular"))
+        self.assertTrue(hero[0]["locked"])
+
+    def test_one_per_month_across_two_months(self):
+        rows = plan.place_hero(plan.fortnight(date(2026, 12, 15), [], 300)
+                               + plan.fortnight(date(2027, 1, 8), [], 300), [], cfg=self.CFG)
+        months = Counter(r["day"][:7] for r in rows if r["format"] == "hero")
+        self.assertEqual(months, Counter({"2026-12": 1, "2027-01": 1}))
+
+    def test_none_before_day(self):
+        rows = plan.place_hero(self.rows(date(2026, 12, 1), 20), [], cfg=self.CFG)  # Dec 1-10 only
+        self.assertFalse(any(r["format"] == "hero" for r in rows))
+
+    def test_skipped_when_month_already_has_hero(self):
+        q = [{"cell": {"format": "hero", "day": "2026-12-20"}}]
+        self.assertFalse(any(r["format"] == "hero" for r in plan.place_hero(self.rows(), q, cfg=self.CFG)))
+        kept = [{"day": "2026-12-21", "format": "hero"}]
+        self.assertFalse(any(r["format"] == "hero" for r in plan.place_hero(self.rows(), [], kept, cfg=self.CFG)))
+
+    def test_disabled_without_credits(self):
+        self.assertFalse(any(r["format"] == "hero" for r in plan.place_hero(self.rows(), [], cfg={})))
+
+    def test_hero_cost_comes_from_config(self):
+        self.assertEqual(plan.cell_cost(plan.HERO), 200)
+
+
+class TestHeroNextRow(unittest.TestCase):
+    ROWS = [{"day": "2026-11-23", "slot": "12:30", "format": "shloka", "id": ""},
+            {"day": "2026-12-20", "slot": "19:30", "format": "hero", "id": ""}]
+
+    def test_backlog_first_before_hero_day(self):
+        self.assertEqual(plan.next_row(self.ROWS, [], today=date(2026, 12, 19))["format"], "shloka")
+
+    def test_hero_jumps_backlog_on_its_day(self):
+        self.assertEqual(plan.next_row(self.ROWS, [], today=date(2026, 12, 20))["format"], "hero")
+
+    def test_without_today_order_is_by_day(self):
+        self.assertEqual(plan.next_row(self.ROWS, [])["format"], "shloka")

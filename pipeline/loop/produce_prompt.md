@@ -32,7 +32,8 @@ in the morning. You run from the lab root (`~/kathakaar-lab`). Every command bel
   `generate_audio`. Download nothing else from anywhere.
 - Credits: the loop has 150 credits for 2026-11 and 300 a month after, inside the 600/month total. Before any
   purchase: get the quote (`estimate_video_cost` / `estimate_audio_cost`, or `get_cost: true`), then
-  `produce.py can-spend <quote>` must print OK. Over cap: fall back to the 0-credit narrated format
+  `produce.py can-spend <quote> --id <id>` must print OK. The monthly **hero** reel has its own cap (200 credits,
+  `pipeline/reel/config.json` hero_monthly) instead of the loop cap and the 10-credit per-reel cap. Over cap: fall back to the 0-credit narrated format
   (`produce.py fallback`). Record every purchase right after it (hero: `reel.py hero-log`; music: `produce.py spend`).
   The Higgsfield balance is compared with the ledger at the end of the run; unrecorded spend is reported.
 - Time: each video gets **75 minutes**. Check with `produce.py clock <id>` at every step boundary. If a video passes
@@ -126,6 +127,14 @@ fail the video ("no verifiable story").
   shots cut to the song's bars; English captions, short punchy lines, one per shot at most; a `hero` transition on
   the hook (REEL_PIPELINE.md). Write `script/shots.json` and `script/edit.json`; bars from `P beats` (or the
   catalogue's timestamps), checked so the hook lands on its beat.
+- **hero** (once a month, cell `hero/popular`, 180-minute budget, `P clock` shows it): the Jatayu recipe, our best
+  video on both platforms (model files: `episodes/006-jatayu-ravana/`). One famous hero (Hanuman, Shiva, Kali,
+  Krishna, Jatayu-like warriors), one decisive action moment from the texts, emotion = courage against odds. The song
+  is a trending popular song from `music-lab/pool/popular/` (pick the one the newest trends digest ranks highest);
+  the cut follows it exactly as **music** below. 12-20 shots, and spend the hero budget where it shows: the opening
+  frame is the action itself (no establishing shot), and the hook and climax shots are `hero` clips on
+  `kling3_0` at 720p (about 10 credits per 5 s; quote each one). Other shots: `seedance_2_0_mini` or local motion.
+  Stop buying when `reel.py <id> hero-plan` refuses. English title naming the hero in the first words.
 - **shloka**: one verse from a `quote` text in `sources/INDEX.md` (check the wording against the passage), on screen
   with its meaning as English captions; 3-6 stills, slow motion; an original or library bed.
 - **dialogue**: the dialogue line from the catalogue (audio from the pool), drum hits, then the song section; as
@@ -145,7 +154,7 @@ lists them; Ravana + Sita prompts carry "clearly separated, not touching". Then
 modern objects, touching where it is forbidden, humour or indignity around a deity → fix the prompt and
 `stills --only N --force`. Then `... motion`.
 
-### Step 5. Hero clips (music/shloka/dialogue only, only if they earn it)
+### Step 5. Hero clips (music/shloka/dialogue/hero only, only if they earn it)
 Budget first: quote with `estimate_video_cost`; `P can-spend <quote>` must print OK and `reel.py <id> hero-plan` must
 exit 0 (it refuses over the per-reel and monthly caps). If either refuses: `P fallback <id> --reason "<why>"` and
 continue as a narrated Short from step 3 (keep the research), or drop the hero shots and make them `local`.

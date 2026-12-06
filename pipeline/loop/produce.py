@@ -18,7 +18,7 @@ Run and video lifecycle
   run-start --balance X / run-end --balance Y   Higgsfield balance at both ends; a drop larger than the ledger's
                                  entries for this run (+1) raises an INBOX failure "unrecorded Higgsfield spend"
 Credits
-  can-spend <credits>            OK, or NO <reason> (exit 1): loop cap and monthly cap
+  can-spend <credits> [--id ID]  OK, or NO <reason> (exit 1): loop cap (hero reel: hero cap) and monthly cap
   spend <id> <credits> --job J [--what audio]   record a generate_audio purchase (always recorded; over cap ->
                                  warning + INBOX failure)
 Network (https, Higgsfield hosts only; no userinfo, IP literals or private addresses)
@@ -71,6 +71,7 @@ WINDOW = (time(0, 30), time(6, 0))  # the night run: start only inside [00:30, 0
 DEFAULT_MAX = 4
 UPLOAD_TIMEOUT = 1800
 VIDEO_MINUTES = 75                 # per-video budget the prompt holds the producer to
+HERO_MINUTES = 180                 # the monthly hero reel: many premium clips, each a multi-minute Higgsfield job
 FALLBACK_CELL = ("narrated", "bed")
 KIND = {"narrated": "narrated_reel", "claim": "claim_reel"}   # music/shloka/dialogue stay music_reel
 PACKAGE = ("out/final/reel_with_song.mp4", "out/package/youtube.md", "out/package/caption_instagram.txt")
@@ -103,8 +104,12 @@ def _resolve(host):
     return [ai[4][0] for ai in socket.getaddrinfo(host, 443, proto=socket.IPPROTO_TCP)]
 
 
-def _can_spend(amount, month):
+def _can_spend(amount, month, hero=False):
+    """(ok, reason). The monthly hero reel answers to its own cap (and the global one), not the loop cap."""
     from reel import budget
+    if hero:
+        why = budget.hero_cap_problem(amount, month, budget.hero_ids())
+        return (False, why) if why else (True, "ok")
     return budget.can_spend(amount, month, budget.queue_ids())
 
 
@@ -279,7 +284,7 @@ def start(now=None, plan_path=None, slug_hint=None, max_videos=None, run_start=N
                     "Its folder is kept: reuse the research, script, stills and voice already there; redo only missing steps")
     plan_path = Path(plan_path or os.environ.get("PLAN_PATH") or plan.PLAN_PATH)
     rows = plan.read(plan_path)
-    row = plan.next_row(rows, records)
+    row = plan.next_row(rows, records, today=now.date())
     if row is None:
         return "STOP plan"
 
@@ -291,7 +296,7 @@ def start(now=None, plan_path=None, slug_hint=None, max_videos=None, run_start=N
         note = ("decision", f"no popular song in music-lab/pool/popular/ for a {fmt} reel: supply one; "
                             "this video was made as a narrated Short instead")
     elif cost > 0:
-        ok, why = _can_spend(cost, now.strftime("%Y-%m"))
+        ok, why = _can_spend(cost, now.strftime("%Y-%m"), hero=fmt == "hero")
         if not ok:
             note = ("info", f"{fmt}/{audio} needs ~{cost:g} credits ({why}); made as a narrated Short instead")
     if note:
@@ -323,8 +328,9 @@ def clock(record_id, now=None) -> str:
     rec = _record(record_id)
     t0 = _ts(rec, "producing")
     mins = int((now - t0).total_seconds() // 60) if t0 else 0
-    return (f"now {now:%H:%M} IST; {record_id} {rec['status']} for {mins} min of {VIDEO_MINUTES}"
-            f" ({max(0, VIDEO_MINUTES - mins)} left)")
+    budget = HERO_MINUTES if (rec.get("cell") or {}).get("format") == "hero" else VIDEO_MINUTES
+    return (f"now {now:%H:%M} IST; {record_id} {rec['status']} for {mins} min of {budget}"
+            f" ({max(0, budget - mins)} left)")
 
 
 def context() -> str:
@@ -599,8 +605,10 @@ def fallback(record_id, reason) -> str:
 
 # ---------------------------------------------------------------- credits
 
-def can_spend(amount, now=None) -> tuple:
-    return _can_spend(float(amount), _ist(now).strftime("%Y-%m"))
+def can_spend(amount, now=None, record_id=None) -> tuple:
+    hero = bool(record_id) and any(r["id"] == record_id and (r.get("cell") or {}).get("format") == "hero"
+                                   for r in vqueue.load())
+    return _can_spend(float(amount), _ist(now).strftime("%Y-%m"), hero=hero)
 
 
 def spend(record_id, amount, job, now=None, what="audio") -> str:
@@ -857,7 +865,8 @@ def main(argv=None) -> int:
     sub.add_parser("window-seconds").add_argument("--now", type=datetime.fromisoformat)
     sub.add_parser("run-start").add_argument("--balance", type=float, required=True)
     sub.add_parser("run-end").add_argument("--balance", type=float, required=True)
-    sub.add_parser("can-spend").add_argument("credits", type=float)
+    cs = sub.add_parser("can-spend"); cs.add_argument("credits", type=float)
+    cs.add_argument("--id", help="video id: the monthly hero reel is checked against its own cap")
     s = sub.add_parser("spend"); s.add_argument("id"); s.add_argument("credits", type=float)
     s.add_argument("--job", required=True); s.add_argument("--what", default="audio", choices=SPEND_WHAT)
     s = sub.add_parser("allow-host"); s.add_argument("id"); s.add_argument("url")
@@ -905,7 +914,7 @@ def main(argv=None) -> int:
         elif a.cmd == "run-end":
             print(run_end_balance(a.balance))
         elif a.cmd == "can-spend":
-            ok, why = can_spend(a.credits)
+            ok, why = can_spend(a.credits, record_id=a.id)
             print("OK" if ok else f"NO {why}")
             return 0 if ok else 1
         elif a.cmd == "spend":

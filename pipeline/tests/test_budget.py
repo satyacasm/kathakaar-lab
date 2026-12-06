@@ -91,3 +91,35 @@ class QueueIdsTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class HeroCapTests(unittest.TestCase):
+    """The monthly hero reel: its own cap replaces the loop and per-reel caps; the global cap still applies."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path = Path(self.tmp.name) / "queue.json"
+        self.path.write_text(json.dumps([{"id": "h", "cell": {"format": "hero"}}, {"id": "a", "cell": {"format": "music"}}]))
+        p = mock.patch.object(vqueue, "QUEUE", self.path)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_hero_ids_split_from_loop_ids(self):
+        self.assertEqual(budget.hero_ids(), {"h"})
+        self.assertEqual(budget.queue_ids(), {"a"})
+
+    def test_hero_spend_does_not_use_loop_cap(self):
+        lg = ledger(("2026-12-20", "h", 180))
+        self.assertEqual(budget.loop_spent("2026-12", budget.queue_ids(), lg), 0)
+
+    def test_hero_cap_allows_200(self):
+        self.assertIsNone(budget.hero_cap_problem(150, "2026-12", {"h"}, ledger(("2026-12-20", "h", 50))))
+
+    def test_hero_cap_blocks_over_200(self):
+        why = budget.hero_cap_problem(20, "2026-12", {"h"}, ledger(("2026-12-20", "h", 190)))
+        self.assertIn("hero cap", why)
+
+    def test_hero_still_answers_to_global_cap(self):
+        why = budget.hero_cap_problem(10, "2026-12", {"h"}, ledger(("2026-12-02", "manual", 595)))
+        self.assertIn("monthly cap", why)
