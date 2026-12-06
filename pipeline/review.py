@@ -14,10 +14,9 @@ Inputs (all read-only): cache/analytics/analytics.sqlite (via analytics.py's tab
 timing files (episodes/<slug>/timing_hi.json, else timing.json; 005 Shorts use cuts/chNN/timing.json) plus
 episodes/<slug>/script/lines.json for the line text. Videos without an episode_slug (test uploads) are excluded.
 
-Score: score.py `score()` is used when written. While it still raises NotImplementedError the pack falls back to a
-PROVISIONAL equal-weight geometric mean of the METRICS ratios and says so in a banner. In both paths, rates
-(`*_per_1k`) for videos with fewer than 300 analytics views count as ratio 1.0 (too few views to trust), and the
-medians of those rates are taken over videos with 300+ views only.
+Score: score.py `score()` (weighted geometric mean, WEIGHTS) over ratios to a fixed baseline (`baseline_medians`: the
+first BASELINE_N videos by publish date) with per-1k rates shrunk toward typical by views (`ratios_for`). If score()
+ever raises NotImplementedError the pack falls back to a PROVISIONAL equal-weight mean and says so in a banner.
 
 --since defaults to the time of the last pack (meta key `review_last_pack`, the only thing this script writes to the
 DB); the first pack has no lower bound. Output defaults to cache/analytics/review/pack_<YYYY-MM-DD>.md (git-ignored).
@@ -132,28 +131,11 @@ def load_rows() -> list[dict]:
 
 def score_all(rows: list[dict]) -> tuple[dict, dict, str]:
     """Return (scores by video_id, medians by metric, mode 'user'|'provisional')."""
-    metrics = scoremod.METRICS
-    med = {}
-    for m in metrics:
-        vals = []
-        for r in rows:
-            v = num(r.get(m))
-            if v is None:
-                continue
-            if m.endswith("_per_1k") and (num(r.get("an_views")) or 0) < MIN_VIEWS:
-                continue
-            vals.append(v)
-        med[m] = statistics.median(vals) if vals else 0.0
+    med = scoremod.baseline_medians(rows)
     mode = "user"
     scores = {}
     for r in rows:
-        low = (num(r.get("an_views")) or 0) < MIN_VIEWS
-        ratios = {}
-        for m in metrics:
-            if m.endswith("_per_1k") and low:
-                ratios[m] = 1.0
-            else:
-                ratios[m] = scoremod.ratio(r.get(m), med[m])
+        ratios = scoremod.ratios_for(r, med)
         try:
             scores[r["video_id"]] = float(scoremod.score(dict(ratios)))
         except NotImplementedError:
@@ -399,16 +381,22 @@ def sec_header(out, today, rows, con, med, mode, since):
                + ", ".join(f"{k} x{v}" for k, v in sorted(buckets.items())))
     out.append(f"- Score mode: **{mode}** ({'score.py score()' if mode == 'user' else 'equal-weight geometric mean'})")
     out.append(f"- Since: {since or 'beginning (first pack)'}")
-    out.append(f"- Small-sample guard: rates (`*_per_1k`) for videos with an_views < {MIN_VIEWS} count as ratio 1.0 "
-               f"(too few views to trust); medians of rates use only videos with {MIN_VIEWS}+ views.")
-    out.append("- Medians (the baseline each ratio divides by): "
+    out.append(f"- Weights: " + ", ".join(f"{m} {w:.0%}" for m, w in scoremod.WEIGHTS.items())
+               + " (weighted geometric mean; 1.0 = typical baseline video). Likes, views and shares blend YouTube and "
+               "Instagram (geometric mean of each platform's ratio to its own baseline; one platform if only one has data).")
+    out.append(f"- Small-sample guard: each `*_per_1k` ratio is shrunk toward 1.0 as "
+               f"(views*r + {scoremod.SHRINK_VIEWS}) / (views + {scoremod.SHRINK_VIEWS}), so a rate from "
+               f"{scoremod.SHRINK_VIEWS} views counts half.")
+    out.append(f"- Fixed baseline: medians come from the first {scoremod.BASELINE_N} videos by publish date "
+               f"(rate medians from those with {scoremod.BASELINE_MIN_VIEWS}+ views), so **scores are comparable "
+               "between packs**. Baseline medians: "
                + ", ".join(f"{m}={med[m]:.3g}" for m in med))
     out.append("")
 
 
 def sec_leaderboard(out, rows, scores):
     out.append("## 2. Leaderboard\n")
-    out.append("Provisional or not, 1.0 = typical Kathakaar video. `*` = rates guarded (an_views < 300).\n")
+    out.append("Provisional or not, 1.0 = typical Kathakaar video. `*` = under 300 views (rates shrunk heavily toward typical).\n")
     out.append("| # | video | score | views | avg_view_pct | shares/1k | subs/1k | bucket | hook | story | emotion | audio | "
                "title_lang | opening | title |")
     out.append("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|")

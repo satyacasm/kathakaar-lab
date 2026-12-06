@@ -410,7 +410,7 @@ def latest_metrics(con: sqlite3.Connection, v: sqlite3.Row) -> dict:
             subs_gained=s["an_subs_gained"], likes=s["an_likes"], comments=s["an_comments"],
         )
     base = m["an_views"]
-    for k in ("shares", "subs_gained", "comments"):
+    for k in ("shares", "subs_gained", "comments", "likes"):
         m[f"{k}_per_1k"] = round(m[k] * 1000 / base, 2) if base and m[k] is not None else None
     return m
 
@@ -420,6 +420,53 @@ def effective(vocab: dict, e: dict) -> dict:
     out.update(e.get("judged", {}))
     out.update(e.get("overrides", {}))
     return out
+
+
+IG_COLS = ["ig_media_id", "ig_views", "ig_likes", "ig_shares", "ig_likes_per_1k", "ig_shares_per_1k"]
+
+
+def _prefix_len(a: str, b: str) -> int:
+    n = 0
+    for x, y in zip(a, b):
+        if x != y:
+            break
+        n += 1
+    return n
+
+
+def attach_instagram(con: sqlite3.Connection, rows: list[dict]) -> None:
+    """Add ig_* columns (latest Reel insights) to each YouTube row of the same episode.
+
+    Reels map to episodes by ig_media.episode_slug. When an episode has several YouTube videos (005: one long video and
+    three Shorts), each Reel goes to the Short whose title shares the longest prefix with the Reel's caption: both
+    open with the same hook line. Rows without a Reel get blank ig_* columns (= no Instagram data, not zero).
+    """
+    for r in rows:
+        r.update({k: None for k in IG_COLS})
+    if not con.execute("SELECT 1 FROM sqlite_master WHERE name='ig_snapshots'").fetchone():
+        return
+    by_slug: dict[str, list[dict]] = {}
+    for r in rows:
+        by_slug.setdefault(r.get("episode_slug") or "", []).append(r)
+    reels = con.execute("SELECT media_id, episode_slug, caption, like_count FROM ig_media "
+                        "WHERE media_product_type='REELS' AND episode_slug IS NOT NULL").fetchall()
+    for m in reels:
+        cands = [r for r in by_slug.get(m["episode_slug"], []) if not r.get("ig_media_id")]
+        if len(cands) > 1:
+            shorts = [r for r in cands if str(r.get("is_short")).lower() in ("1", "true", "yes")] or cands
+            cap = (m["caption"] or "").strip()
+            cands = [max(shorts, key=lambda r: _prefix_len((r.get("title") or "").strip(), cap))]
+        if not cands:
+            continue
+        s = con.execute("SELECT views, likes, like_count, shares FROM ig_snapshots WHERE media_id=? AND has_data=1 "
+                        "ORDER BY id DESC LIMIT 1", (m["media_id"],)).fetchone()
+        if not s or not s["views"]:
+            continue
+        likes = s["likes"] if s["likes"] is not None else (s["like_count"] if s["like_count"] is not None else m["like_count"])
+        row = cands[0]
+        row.update(ig_media_id=m["media_id"], ig_views=s["views"], ig_likes=likes, ig_shares=s["shares"])
+        row["ig_likes_per_1k"] = round(likes * 1000 / s["views"], 2) if likes is not None else None
+        row["ig_shares_per_1k"] = round(s["shares"] * 1000 / s["views"], 2) if s["shares"] is not None else None
 
 
 def table_rows() -> tuple[list[dict], list[str]]:
@@ -436,6 +483,7 @@ def table_rows() -> tuple[list[dict], list[str]]:
         row.update(eff)
         row.update(latest_metrics(con, v))
         rows.append(row)
+    attach_instagram(con, rows)
     cols: list[str] = []
     for r in rows:
         for k in r:
