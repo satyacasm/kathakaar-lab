@@ -255,3 +255,13 @@ class TestHeroNextRow(unittest.TestCase):
 
     def test_without_today_order_is_by_day(self):
         self.assertEqual(plan.next_row(self.ROWS, [])["format"], "shloka")
+
+
+class TestCellScoresFrom(unittest.TestCase):
+    def test_series_parts_are_not_plannable_cells(self):
+        recs = [{"id": "a", "status": "posted", "cell": {"format": "music", "audio": "library"}},
+                {"id": "b", "status": "posted", "cell": {"format": "series", "audio": "own"}}]
+        rows = [{"episode_slug": "a", "video_id": "v1"}, {"episode_slug": "b", "video_id": "v2"}]
+        cs = plan.cell_scores_from(recs, rows, {"v1": 1.2, "v2": 0.6})
+        self.assertEqual(cs, {("music", "library"): 1.2})
+        plan.exploit_week(date(2026, 12, 21), cs, 300, plan.existing_counts(recs))   # no KeyError

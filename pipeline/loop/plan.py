@@ -387,13 +387,14 @@ def _credits_left(records, today) -> float:
 
 
 def cell_scores_from(records: list, rows: list, scores: dict) -> dict:
-    """Median score per (format, audio) cell: loop records (id = episode slug) joined to scored videos."""
+    """Median score per (format, audio) cell: loop records (id = episode slug) joined to scored videos.
+    Only plannable experiment cells count: series parts and the hero reel are scheduled elsewhere."""
     cell_of = {r["id"]: (r["cell"]["format"], r["cell"]["audio"]) for r in records
                if r.get("status") in COUNTED and r.get("cell")}
     by = {}
     for row in rows:
         c = cell_of.get(row.get("episode_slug"))
-        if c is not None and row.get("video_id") in scores:
+        if c in CELLS and row.get("video_id") in scores:
             by.setdefault(c, []).append(scores[row["video_id"]])
     return {c: statistics.median(v) for c, v in by.items()}
 
